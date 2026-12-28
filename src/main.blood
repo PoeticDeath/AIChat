@@ -1,0 +1,344 @@
+/// A terminal chat REPL for a machine-local OpenAI-compatible model server.
+namespace aichat
+
+priv struct Session {
+    pub history: Vec<ChatMessage>,
+    pub config: Config,
+}
+
+priv struct Parsed {
+    pub cfg: Config,
+    pub prompt: Option<str>,
+    pub quit: bool,
+    pub bad: bool,
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let parsed = parse_args(std.os.args())?
+        if parsed.bad {
+            std.sys.Stdio.eprintln("aichat: bad arguments -- run `aichat --help`")
+            return 2
+        }
+        if parsed.quit { return 0 }
+        provide {
+            http.DnsLookup,
+            http.TlsNone,
+            http.ClientFetch(parsed.cfg.fetch_policy()),
+        } {
+            let code: u8 = try {
+                run(move parsed.cfg, parsed.prompt)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("aichat: io failure on the chat turn")
+                    1
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("aichat: the server reply was not valid JSON")
+                    1
+                }
+            }
+            code
+        }
+    }
+}
+
+priv fn run(move cfg: Config, prompt: Option<str>) -> u8
+    needs {
+        std.sys.Stdio,
+        http.Client,
+        http.Tls,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        http.HostLookup,
+    }
+    fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.write_out("aichat: model ${cfg.model} at ${cfg.chat_url()}\n")?
+    let session: Session = Session { history: [], config: cfg }
+    if prompt is .Some(p) {
+        turn(mut session, p)?
+        return 0
+    }
+    std.sys.Stdio.write_out("type a message, or /help for commands\n")?
+    repl(mut session)?
+}
+
+priv fn repl(mut session: Session) -> u8
+    needs {
+        std.sys.Stdio,
+        http.Client,
+        http.Tls,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        http.HostLookup,
+    }
+    fails { std.sys.IoError, std.Malformed } {
+    let pending: str = ""
+    loop {
+        std.sys.Stdio.write_out("you> ")?
+        let .Some(raw) = read_line(mut pending)? else {
+            std.sys.Stdio.write_out("\nbye\n")?
+            return 0
+        }
+        let text: str = raw.trim()
+        if text.is_empty() { continue }
+        if text.starts_with("/") {
+            if !command(text, mut session)? { return 0 }
+            continue
+        }
+        turn(mut session, text)?
+        continue
+    }
+    0
+}
+
+/// Send `text` as the user turn, print the reply, and keep both in history.
+priv fn turn(mut session: Session, text: str) -> bool
+    needs {
+        std.sys.Stdio,
+        http.Client,
+        http.Tls,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        http.HostLookup,
+    }
+    fails { std.sys.IoError } {
+    session.history.push(ChatMessage { role: "user", content: text.clone() })
+    std.sys.Stdio.write_out("ai> ")?
+    let reply: str = ""
+    let ok: bool = true
+    try {
+        chat(session.config, session.history.view_of(), |t: str| -> () {
+            reply.push(t)
+            try { std.sys.Stdio.write_out(t)? } catch { std.sys.IoError { .. } => ok = false }
+        })?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken
+            | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } =>
+            std.sys.Stdio.eprintln("aichat: bad request header -- check --key")
+        e => {
+            std.sys.Stdio.eprintln("aichat: ${e.describe()}")
+            std.sys.Stdio.eprintln("  is the server listening at ${session.config.chat_url()}?")
+            ok = false
+        }
+    }
+    std.sys.Stdio.write_out("\n")?
+    if !reply.is_empty() {
+        session.history.push(ChatMessage { role: "assistant", content: reply })
+    }
+    ok
+}
+
+/// Read up to the next newline, keeping any leftover bytes for the next line.
+priv fn read_line(mut pending: str) -> Option<str>
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    loop {
+        let nl: Option<u64> = (try { pending.find("\n")? }).ok()
+        if nl is .Some(i) {
+            let line: str = pending[0..i].clone()
+            pending = if i + 1 < pending.len() { pending[i + 1..pending.len()].clone() } else { "" }
+            return .Some(line)
+        }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+        let n: u64 = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            let rest: str = pending.clone()
+            pending = ""
+            return if rest.is_empty() { .None } else { .Some(rest) }
+        }
+        pending.push(chunk.to_str()?)
+    }
+}
+
+priv fn command(text: str, mut session: Session) -> bool
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let parts: Vec<str> = text.split(" ")
+    let .Some(cmd) = parts.get_cloned(0) else { return true }
+    if cmd == "/exit" || cmd == "/quit" || cmd == "/bye" {
+        std.sys.Stdio.write_out("bye\n")?
+        return false
+    }
+    if cmd == "/help" {
+        std.sys.Stdio.write_out(help_text())?
+        return true
+    }
+    if cmd == "/reset" {
+        session.history.clear()
+        std.sys.Stdio.write_out("history cleared\n")?
+        return true
+    }
+    if cmd == "/sys" {
+        if parts.len() < 2 {
+            std.sys.Stdio.write_out("usage: /sys TEXT\n")?
+            return true
+        }
+        session.config.system = rest(parts.view_of(), 1)
+        std.sys.Stdio.write_out("system prompt set\n")?
+        return true
+    }
+    if cmd == "/model" {
+        if parts.len() < 2 {
+            std.sys.Stdio.write_out("usage: /model NAME\n")?
+            return true
+        }
+        let .Some(name) = parts.get_view(1) else { return true }
+        session.config.model = name.to_owned()
+        std.sys.Stdio.write_out("model: ${session.config.model}\n")?
+        return true
+    }
+    if cmd == "/url" {
+        std.sys.Stdio.write_out("the connection policy is fixed at start -- restart with --url URL\n")?
+        return true
+    }
+    if cmd == "/stream" {
+        let value: Option<str> = parts.get_cloned(1)
+        if value is .Some(v) {
+            if v == "on" { session.config.stream = true }
+            if v == "off" { session.config.stream = false }
+        }
+        std.sys.Stdio.write_out("streaming: ${session.config.stream}\n")?
+        return true
+    }
+    if cmd == "/temp" {
+        if parts.len() < 2 {
+            std.sys.Stdio.write_out("usage: /temp X\n")?
+            return true
+        }
+        let v: Option<f64> = (try { std.num.parse_f64(parts.get_cloned(1)?? "")? }).ok()
+        if v is .Some(x) { session.config.temperature = x }
+        std.sys.Stdio.write_out("temperature: ${session.config.temperature}\n")?
+        return true
+    }
+    if cmd == "/tokens" {
+        if parts.len() < 2 {
+            std.sys.Stdio.write_out("usage: /tokens N\n")?
+            return true
+        }
+        let v: Option<u64> = (try { std.num.parse_u64(parts.get_cloned(1)?? "")? }).ok()
+        if v is .Some(n) { session.config.max_tokens = n }
+        std.sys.Stdio.write_out("max_tokens: ${session.config.max_tokens}\n")?
+        return true
+    }
+    if cmd == "/history" {
+        std.sys.Stdio.write_out("${session.history.len()} messages\n")?
+        return true
+    }
+    std.sys.Stdio.write_out("unknown command -- /help\n")?
+    true
+}
+
+priv fn parse_args(args: [str]) -> Parsed
+    needs { std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let out: Parsed = Parsed { cfg: Config {}, prompt: .None, quit: false, bad: false }
+    apply_env(mut out.cfg)
+    loop (i: u64 = 0) {
+        if i >= args.len() { break () }
+        let a: str = args[i]
+        if a == "-h" || a == "--help" {
+            std.sys.Stdio.write_out(help_text())?
+            out.quit = true
+            break ()
+        }
+        if a == "--url" || a == "--base" {
+            if i + 1 >= args.len() { out.bad = true; break () }
+            out.cfg.base = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if a == "--model" {
+            if i + 1 >= args.len() { out.bad = true; break () }
+            out.cfg.model = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if a == "--key" {
+            if i + 1 >= args.len() { out.bad = true; break () }
+            out.cfg.key = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if a == "--system" {
+            if i + 1 >= args.len() { out.bad = true; break () }
+            out.cfg.system = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if a == "--temp" {
+            if i + 1 >= args.len() { out.bad = true; break () }
+            let v: Option<f64> = (try { std.num.parse_f64(args[i + 1])? }).ok()
+            if v is .None { out.bad = true; break () }
+            out.cfg.temperature = v ?? 0.7
+            continue(i + 2)
+        }
+        if a == "--tokens" {
+            if i + 1 >= args.len() { out.bad = true; break () }
+            let v: Option<u64> = (try { std.num.parse_u64(args[i + 1])? }).ok()
+            if v is .None { out.bad = true; break () }
+            out.cfg.max_tokens = v ?? 0
+            continue(i + 2)
+        }
+        if a == "--stream" {
+            out.cfg.stream = true
+            continue(i + 1)
+        }
+        if a == "--no-stream" {
+            out.cfg.stream = false
+            continue(i + 1)
+        }
+        if a == "--" {
+            out.prompt = .Some(rest(args, i + 1))
+            break ()
+        }
+        if a.starts_with("--") { out.bad = true; break () }
+        out.prompt = .Some(rest(args, i))
+        break ()
+    }
+    out
+}
+
+pub fn apply_env(mut cfg: Config) needs { std.sys.Env } {
+    let b: Option<str> = std.sys.Env.var("OPENAI_BASE_URL")
+    if b is .Some(v) { cfg.base = v.clone() }
+    let m: Option<str> = std.sys.Env.var("OPENAI_MODEL")
+    if m is .Some(v) { cfg.model = v.clone() }
+    let k: Option<str> = std.sys.Env.var("OPENAI_API_KEY")
+    if k is .Some(v) { cfg.key = v.clone() }
+    let s: Option<str> = std.sys.Env.var("OPENAI_SYSTEM")
+    if s is .Some(v) { cfg.system = v.clone() }
+}
+
+priv fn rest(items: [str], from: u64) -> str {
+    let out: str = ""
+    loop (j: u64 = from) {
+        if j >= items.len() { break () }
+        if !out.is_empty() { out.push(" ") }
+        out.push(items[j])
+        continue(j + 1)
+    }
+    out
+}
+
+priv fn help_text() -> str {
+    let text: str = """
+usage: aichat [--url URL] [--model NAME] [--key KEY] [--system TEXT]
+                  [--temp X] [--tokens N] [--stream] [--no-stream] [PROMPT]
+
+Chat with an OpenAI-compatible HTTP server for a local model (llama-server,
+Ollama, LM Studio, vLLM). With PROMPT, one turn; without, an interactive REPL.
+
+  --url URL       base URL, default http://localhost:8080/v1 (env OPENAI_BASE_URL)
+  --model NAME    model name, default "local" (env OPENAI_MODEL)
+  --key KEY       API key sent as a bearer token (env OPENAI_API_KEY)
+  --system TEXT   system prompt (env OPENAI_SYSTEM)
+  --temp X        temperature, default 0.7
+  --tokens N      max_tokens; 0 lets the server choose
+  --stream        stream tokens as they arrive (default)
+  --no-stream     buffer the whole reply before printing it
+
+REPL commands: /help /reset /sys TEXT /model NAME /url /stream on|off
+/temp X /tokens N /history /exit
+"""
+    "${text}\n"
+}

@@ -1,0 +1,254 @@
+/// The window front end for the same OpenAI-compatible client the CLI uses.
+/// A request runs on a task that writes streamed tokens into a shared slot, and
+/// the window polls that slot, so a reply paints token by token.
+namespace aichat
+
+@derive(Eq)
+pub enum GuiMsg {
+    Input(str),
+    Send,
+    Poll,
+    Clear,
+    Quit,
+    Fullscreen,
+}
+
+/// The hint the empty input box paints, so the window shows what to type.
+pub fn placeholder_hint() -> str { "Type a message, Enter to send" }
+
+/// Focus the input box once, so the window accepts typing and Enter from the first frame.
+pub fn focus_input(mut s: GuiState, mut cmds: ui.Cmds<GuiMsg>) {
+    if s.focused { return }
+    s.focused = true
+    cmds.focus(ui.key("root").child("input").child("msg"))
+}
+
+pub struct GuiState {
+    pub history: Vec<ChatMessage>,
+    pub input: str,
+    pub draft: str,
+    pub busy: bool,
+    pub status: str,
+    /// Set once the window has taken keyboard focus for the input box.
+    pub focused: bool = false,
+}
+
+/// The mailbox between the request task and the window: tokens in, done and an
+/// error string out.
+pub struct Slot {
+    pub tokens: Vec<str> = [],
+    pub done: bool = false,
+    pub err: str = "",
+}
+
+pub fn new_state(cfg: Config) -> GuiState {
+    GuiState {
+        history: [],
+        input: "",
+        draft: "",
+        busy: false,
+        status: "model ${cfg.model} at ${cfg.chat_url()}",
+        focused: false,
+    }
+}
+
+/// Start a turn: the user text joins history and the window waits for tokens.
+pub fn begin_turn(mut s: GuiState) {
+    if s.busy || s.input.is_empty() { return }
+    s.history.push(ChatMessage { role: "user", content: s.input.clone() })
+    s.input = ""
+    s.draft = ""
+    s.status = "thinking..."
+    s.busy = true
+}
+
+/// Move whatever the task has produced into the window state. Returns true when
+/// the window needs another poll.
+pub fn drain_slot(mut s: GuiState, mut slot: Slot) -> bool {
+    let toks: Vec<str> = std.mem.take(mut slot.tokens)
+    for t in toks { s.draft.push(t) }
+    if !s.draft.is_empty() { s.status = "streaming..." }
+    if slot.done {
+        slot.done = false
+        if !s.draft.is_empty() {
+            s.history.push(ChatMessage { role: "assistant", content: s.draft.clone() })
+            s.draft = ""
+        }
+        if !slot.err.is_empty() {
+            s.status = slot.err.clone()
+            slot.err = ""
+        } else {
+            s.status = ""
+        }
+        s.busy = false
+        return false
+    }
+    s.busy
+}
+
+pub fn draw(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let body = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let field = v.style(ui.Style {
+        bg: .Some(t.surface),
+        border: .Some(t.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(8.0),
+        color: .Some(t.text),
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+    })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.row("head", ui.Box { gap: 10.0 }) { mut v =>
+            v.text("title", "aichat", title)
+            v.text("status", s.status, muted)
+            v.space()
+            ui.kit.button(mut v, "max", "Maximize",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false, disabled: false },
+                .Dark, GuiMsg.Fullscreen)
+            ui.kit.button(mut v, "quit", "Close",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false, disabled: false },
+                .Dark, GuiMsg.Quit)
+        }
+        v.scroll("log", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            loop (i: u64 = 0) {
+                if i >= s.history.len() { break () }
+                let .Some(m) = s.history.get_view(i) else { break () }
+                let who: str = if m.role == "user" { "you" } else { "ai" }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.text("who${i}", "${who}:", muted)
+                    v.text_box("said${i}", m.content, .Fill, .Hug, body)
+                }
+                continue(i + 1)
+            }
+            if !s.draft.is_empty() {
+                v.row("draft", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.text("draftwho", "ai:", muted)
+                    v.text_box("draftbody", s.draft, .Fill, .Hug, body)
+                }
+            }
+        }
+        v.row("input", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.field("msg", placeholder_hint(), s.input,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field },
+                |move next: str| -> GuiMsg {
+                GuiMsg.Input(next)
+            })
+            // Enter sends: the binding must sit on the field node, the last node
+            // declared before it, because a focus-owned key fires only on the focused node.
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.Send)
+            ui.kit.button(mut v, "send", "Send",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: false, disabled: s.busy },
+                .Dark, GuiMsg.Send)
+            v.button("clear", "Clear", GuiMsg.Clear)
+        }
+    }
+}
+
+/// One turn for the window: stream tokens into `cell`, then mark it done.
+pub fn run_turn(cfg: Config, snapshot: [ChatMessage],
+    cell: std.sync.Shared<std.sync.Mutex<Slot>>)
+    needs {
+        http.Client,
+        http.Tls,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        http.HostLookup,
+    } {
+    let cell_share = cell.share()
+    try {
+        chat(cfg, snapshot, |t: str| -> () {
+            std.sync.Shared.with_mutex(cell_share, { mut slot => slot.tokens.push(t.clone()) })
+        })?
+    } catch {
+        http.ClientError.Response { status, .. } => std.sync.Shared.with_mutex(cell_share,
+            { mut slot => slot.err = "server answered ${status} -- check --url" })
+        http.ClientError.Request { .. } => std.sync.Shared.with_mutex(cell_share,
+            { mut slot => slot.err = "no answer -- is the server listening?" })
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken
+            | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } =>
+            std.sync.Shared.with_mutex(cell_share,
+                { mut slot => slot.err = "bad request header -- check --key" })
+    }
+    std.sync.Shared.with_mutex(cell_share, { mut slot => slot.done = true })
+    std.sync.Shared.release_mutex(move cell_share)
+}
+
+pub fn worker_loop(cfg: Config, req: std.sync.Channel<Vec<ChatMessage>>,
+    cell: std.sync.Shared<std.sync.Mutex<Slot>>)
+    needs {
+        http.Client,
+        http.Tls,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        http.HostLookup,
+    } {
+    loop {
+        try {
+            let msgs: Vec<ChatMessage> = req.recv()?
+            run_turn(cfg, msgs.view_of(), cell)
+        } catch {
+            std.sync.ChannelClosed { .. } => break (),
+        }
+    }
+}
+
+namespace aichat.gui
+
+pub fn main() -> u8 fails { std.tasks.NoError } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost } {
+        let cfg: aichat.Config = aichat.Config {}
+        aichat.apply_env(mut cfg)
+        provide {
+            http.DnsLookup,
+            http.TlsNone,
+            http.ClientFetch(cfg.fetch_policy()),
+        } {
+            let cell: std.sync.Shared<std.sync.Mutex<aichat.Slot>> =
+                std.sync.Shared.new_mutex<aichat.Slot>(aichat.Slot {})
+            let req_ch: std.sync.Channel<Vec<aichat.ChatMessage>> =
+                std.sync.Channel.new<Vec<aichat.ChatMessage>>(8)
+            defer req_ch.close_drain(|move _: Vec<aichat.ChatMessage>| {})
+            defer std.sync.Shared.release_mutex(move cell)
+            scope {
+                let worker = fork { aichat.worker_loop(cfg, req_ch, cell) }
+                let out: u8 = ui.run("aichat", 620.0, 760.0,
+                    aichat.new_state(cfg), aichat.draw,
+                    |mut s: aichat.GuiState, move m: aichat.GuiMsg, move cmds: ui.Cmds<aichat.GuiMsg>| -> ui.Cmds<aichat.GuiMsg> {
+                        match move m {
+                            .Input(text) => { s.input = text }
+                            .Clear => { s.history.clear(); s.draft = ""; s.status = "" }
+                            .Send => {
+                                aichat.begin_turn(mut s)
+                                if s.busy {
+                                    let snapshot: Vec<aichat.ChatMessage> = s.history.clone()
+                                    match req_ch.try_send(snapshot) {
+                                        .Ok(()) => cmds.after(std.time.millis(80), aichat.GuiMsg.Poll),
+                                        .Err(.Full { item }) => s.status = "queue full",
+                                        .Err(.Closed { item }) => s.status = "worker stopped",
+                                    }
+                                }
+                            }
+                            .Quit => cmds.quit()
+                            .Fullscreen => cmds.fullscreen()
+                            .Poll => {
+                                let need: bool = std.sync.Shared.with_mutex(cell,
+                                    { mut slot => aichat.drain_slot(mut s, mut slot) })
+                                if need { cmds.after(std.time.millis(80), aichat.GuiMsg.Poll) }
+                            }
+                        }
+                        aichat.focus_input(mut s, mut cmds)
+                        move cmds
+                    })
+                req_ch.close()
+                worker.join()?
+                out
+            }
+        }
+    }
+}

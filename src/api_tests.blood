@@ -1,0 +1,151 @@
+namespace aichat
+
+priv fn completion(text: str) -> ChatCompletion {
+    ChatCompletion {
+        id: "mock",
+        model: "tiny",
+        choices: [Choice {
+            index: 0,
+            message: .Some(ChatMessage { role: "assistant", content: text.clone() }),
+            delta: .None,
+            finish_reason: .Some("stop"),
+        }],
+    }
+}
+
+priv fn test_cfg(base: str, stream: bool) -> Config {
+    Config { base: base.clone(), model: "tiny", system: "", max_tokens: 8, stream }
+}
+
+pub fn one_history(text: str) -> Vec<ChatMessage> {
+    [ChatMessage { role: "user", content: text.clone() }]
+}
+
+priv fn sse_body(tokens: [str]) -> str {
+    let out: str = ""
+    for t in tokens {
+        let chunk = ChatCompletion {
+            id: "1",
+            model: "m",
+            choices: [Choice {
+                index: 0,
+                delta: .Some(Delta { role: "assistant", content: t.clone() }),
+                finish_reason: .None,
+            }],
+        }
+        out.push(http.format_sse_event(.None, .None, std.json.encode(chunk), .None))
+    }
+    out.push(http.format_sse_event(.None, .None, "[DONE]", .None))
+    out
+}
+
+test "chat_url completes a base url" {
+    assert Config { base: "http://localhost:8080/v1" }.chat_url()
+        == "http://localhost:8080/v1/chat/completions"
+    assert Config { base: "http://x:1234/" }.chat_url() == "http://x:1234/chat/completions"
+    assert Config { base: "http://y/v1/chat/completions" }.chat_url()
+        == "http://y/v1/chat/completions"
+}
+
+test "cleartext is allowed for a local base and https keeps the tls default" {
+    assert Config { base: "http://localhost:8080/v1" }.allow_cleartext()
+    assert Config { base: "http://127.0.0.1:8080/v1" }.allow_cleartext()
+    assert !Config { base: "https://api.openai.com/v1" }.allow_cleartext()
+    assert Config { base: "http://localhost/v1" }.fetch_policy().allow_private_ips
+}
+
+test "the request body is the OpenAI shape" {
+    let msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: "hi" }]
+    let body = std.json.encode(chat_request(test_cfg("http://x/v1", false), msgs.view_of()))
+    assert body.contains(r#""model":"tiny""#)
+    assert body.contains(r#""messages":[{"role":"user","content":"hi"}]"#)
+    assert body.contains(r#""stream":false"#)
+    assert body.contains(r#""max_tokens":8"#)
+}
+
+test "the system prompt comes first and max_tokens is dropped when 0" {
+    let msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: "hi" }]
+    let c = Config { base: "http://x/v1", model: "tiny", system: "be brief", max_tokens: 0, stream: true }
+    let body = std.json.encode(chat_request(c, msgs.view_of()))
+    assert body.contains(r#""messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}]"#)
+    assert body.contains(r#""stream":true"#)
+    assert !body.contains("max_tokens")
+}
+
+test "a stream chunk gives its delta" {
+    let d = stream_text(
+        r#"{"id":"1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}"#
+    )?
+    assert d == .Some("Hel")
+    let e = stream_text(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#)?
+    assert e is .None
+}
+
+test "a buffered completion gives its message" {
+    let done = std.json.decode<ChatCompletion>(
+        r#"{"id":"1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi there"},"finish_reason":"stop"}]}"#
+    )?
+    assert choice_text(done) == .Some("hi there")
+    let empty = std.json.decode<ChatCompletion>(r#"{"id":"1","model":"m","choices":[]}"#)?
+    assert choice_text(empty) is .None
+}
+
+test "the bearer token is sent only when a key is set" {
+    let msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: "hi" }]
+    let keyed = Config { base: "http://model.test/v1", model: "tiny", key: "k", system: "", stream: false }
+    let req = build_request(keyed, msgs.view_of())?
+    assert req.headers.get("Authorization") == .Some("Bearer k")
+    assert req.url == "http://model.test/v1/chat/completions"
+    let plain = Config { base: "http://model.test/v1", model: "tiny", system: "", stream: false }
+    assert build_request(plain, msgs.view_of())?.headers.get("Authorization") is .None
+}
+
+test "a chat turn goes through the http client" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200,
+            std.json.encode(completion("hello from tiny")))
+        let out: str = ""
+        chat_buffered(test_cfg("http://model.test/v1", false),
+            one_history("hi").view_of(),
+            |t: str| -> () { out.push(t) })?
+        assert out == "hello from tiny"
+    }
+}
+
+test "a server error is reported, not swallowed" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 500, "boom")
+        let ok: bool = true
+        try {
+            chat_buffered(test_cfg("http://model.test/v1", false),
+                one_history("hi").view_of(),
+                |_t: str| -> () {})?
+        } catch {
+            http.ClientError.Response { status, .. } => {
+                assert status == 500
+                ok = false
+            }
+            http.ClientError.Request { .. } => ok = false, _ => ?
+        }
+        assert !ok
+    }
+}
+
+test "the sse stream parses into tokens, stopping at [DONE]" {
+    let payload: str = sse_body([
+        "You ",
+        "said: ",
+        "hello",
+    ])
+    let bytes: Vec<u8> = std.bytes.of_str(payload)
+    let parser: http.SseParser = http.SseParser.new()
+    let at: u64 = 0
+    let out: str = ""
+    loop {
+        let .Some(e) = http.SseParser.step(mut parser, bytes.view_of(), mut at)? else { break () }
+        if e.data == "[DONE]" { break () }
+        let token: Option<str> = stream_text(e.data)?
+        if token is .Some(t) { out.push(t) }
+    }
+    assert out == "You said: hello"
+}

@@ -1,0 +1,179 @@
+/// A client for OpenAI-compatible HTTP chat servers, aimed at local model servers
+/// (llama-server, Ollama, LM Studio, vLLM). Cleartext loopback is the normal case for
+/// a machine-local server, so the fetch policy allows `http://` and private addresses.
+namespace aichat
+
+pub struct Config {
+    pub base: str = "http://localhost:8080/v1",
+    pub model: str = "local",
+    pub key: str = "",
+    pub system: str = "You are a helpful assistant. Be brief.",
+    pub temperature: f64 = 0.7,
+    pub max_tokens: u64 = 1024,
+    pub stream: bool = true,
+}
+
+/// The chat completions endpoint for `base`, which may be a root URL, a `/v1` base,
+/// or the endpoint itself.
+pub fn Config.chat_url(c: Config) -> str {
+    if c.base.ends_with("/chat/completions") { return c.base.clone() }
+    let out: str = c.base.clone()
+    if !out.ends_with("/") { out.push("/") }
+    out.push("chat/completions")
+    out
+}
+
+/// Cleartext is fine for a loopback model server; an `https://` base keeps the TLS default.
+pub fn Config.allow_cleartext(c: Config) -> bool {
+    !c.base.starts_with("https://")
+}
+
+pub fn Config.fetch_policy(c: Config) -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: c.allow_cleartext(), allow_private_ips: true }
+}
+
+pub fn Config.stream_policy(c: Config) -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: c.allow_cleartext(),
+        allow_private_ips: true,
+        read_chunk_bytes: 0,
+        max_head_bytes: 0,
+        max_body_bytes: .None,
+    }
+}
+
+/// Long local generations are slow, so the header and total ceilings are generous.
+pub fn Config.timeout(c: Config) -> http.ClientTimeout {
+    if c.stream {
+        http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 300_000 }
+    } else {
+        http.ClientTimeout { connect_ms: 10_000, headers_ms: 900_000, total_ms: 1_200_000, idle_ms: 300_000 }
+    }
+}
+
+@derive(std.Json)
+pub struct ChatMessage {
+    pub role: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+pub struct ChatRequest {
+    pub model: str,
+    pub messages: Vec<ChatMessage>,
+    pub stream: bool = false,
+    pub temperature: f64 = 0.7,
+    @std.Json(omit_empty)
+    pub max_tokens: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct Delta {
+    pub role: str = "",
+    pub content: str = "",
+}
+
+@derive(std.Json)
+pub struct Choice {
+    pub index: u64 = 0,
+    pub message: Option<ChatMessage> = .None,
+    pub delta: Option<Delta> = .None,
+    pub finish_reason: Option<str> = .None,
+}
+
+/// Reads both the buffered `message` shape and the streaming `delta` shape, so one type
+/// covers a whole completion and each `data:` chunk.
+@derive(std.Json)
+pub struct ChatCompletion {
+    pub id: str = "",
+    pub model: str = "",
+    pub choices: Vec<Choice> = [],
+}
+
+/// The request body for `history`, with the system prompt first when set.
+pub fn chat_request(c: Config, history: [ChatMessage]) -> ChatRequest {
+    let msgs: Vec<ChatMessage> = []
+    if !c.system.is_empty() {
+        msgs.push(ChatMessage { role: "system", content: c.system.clone() })
+    }
+    for m in history {
+        msgs.push(m.clone())
+    }
+    ChatRequest {
+        model: c.model.clone(),
+        messages: msgs,
+        stream: c.stream,
+        temperature: c.temperature,
+        max_tokens: if c.max_tokens == 0 { .None } else { .Some(c.max_tokens) },
+    }
+}
+
+pub fn build_request(c: Config, history: [ChatMessage]) -> http.ClientRequest
+    fails { http.InvalidHeader } {
+    let req: http.ClientRequest = http.ClientRequest.post(c.chat_url())
+        .with_json(chat_request(c, history))
+        .with_timeout(c.timeout())
+        .with_max_response_bytes(16 * 1024 * 1024)
+    if c.key.is_empty() { return req }
+    req.with_bearer(c.key)?
+}
+
+/// One turn, buffering the whole reply: `on_token` is called once with all the text.
+pub fn chat_buffered(c: Config, history: [ChatMessage], on_token: |str| -> ())
+    needs { http.Client }
+    fails { http.ClientError, http.InvalidHeader } {
+    let req: http.ClientRequest = build_request(c, history)?
+    let resp: http.ClientResponse = http.Client.execute(req)?.filter_status_ok()?
+    let done: ChatCompletion = resp.json<ChatCompletion>()?
+    let text: Option<str> = choice_text(done)
+    if text is .Some(t) { on_token(t) }
+}
+
+/// One turn, streaming `text/event-stream` chunks: `on_token` is called per token.
+pub fn chat_stream(c: Config, history: [ChatMessage], on_token: |str| -> ())
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { http.ClientError, http.InvalidHeader } {
+    let req: http.ClientRequest = build_request(c, history)?
+    let _ = http.stream_request_sse(req, c.stream_policy(), |ev: http.SseEvent| -> bool {
+        if ev.data == "[DONE]" { return false }
+        let text: Option<str> = try { stream_text(ev.data)? } catch { std.json.Bad { .. } => .None }
+        if text is .Some(t) { on_token(t) }
+        true
+    })?
+}
+
+/// One turn, buffered or streaming by `c.stream`.
+pub fn chat(c: Config, history: [ChatMessage], on_token: |str| -> ())
+    needs {
+        http.Client,
+        http.Tls,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        http.HostLookup,
+    }
+    fails { http.ClientError, http.InvalidHeader } {
+    if c.stream {
+        chat_stream(c, history, on_token)?
+    } else {
+        chat_buffered(c, history, on_token)?
+    }
+}
+
+/// The text of one `data:` payload, which is a completion chunk in streaming mode.
+pub fn stream_text(data: str) -> Option<str> fails { std.json.Bad } {
+    let chunk: ChatCompletion = std.json.decode<ChatCompletion>(data)?
+    choice_text(chunk)
+}
+
+/// The text a server put in its first choice, as `message` (buffered) or `delta` (streaming).
+pub fn choice_text(done: ChatCompletion) -> Option<str> {
+    let .Some(ch) = done.choices.get_cloned(0) else { return .None }
+    if ch.message is .Some(msg) {
+        if !msg.content.is_empty() { return .Some(msg.content.clone()) }
+    }
+    if ch.delta is .Some(d) {
+        if !d.content.is_empty() { return .Some(d.content.clone()) }
+    }
+    .None
+}

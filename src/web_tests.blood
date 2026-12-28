@@ -1,0 +1,269 @@
+/// Tests for the browser front end: the page route, and the `/chat` proxy against
+/// a stand-in model server on a real loopback socket.
+namespace aichat.web
+
+priv fn body_text(resp: http.Response) -> str {
+    match resp.body {
+        .Text(t) => t.clone(),
+        .Bytes(b) => (try { std.text.from_utf8_slice(b.view_of())? }).ok() ?? "",
+        _ => "",
+    }
+}
+
+priv fn base_patch(port: u16) -> std.sys.EnvPatch fails { std.Malformed } {
+    std.sys.EnvPatch.new().set("OPENAI_BASE_URL", "http://127.0.0.1:$port/v1")?
+}
+
+priv fn chat_json(text: str) -> str {
+    std.json.encode(aichat.chat_request(
+        aichat.Config { base: "http://127.0.0.1/v1", model: "browser", system: "", stream: false },
+        aichat.one_history(text).view_of()))
+}
+
+test "the page route serves the chat page" {
+    provide {
+        std.sys.Host,
+        http.LiteralLookup,
+        http.TlsNone,
+        http.ClientFetch(aichat.Config { base: "http://127.0.0.1" }.fetch_policy()),
+        WebApi,
+    } {
+        let resp: http.Response = http.call(.Get, "/", "", "")
+        assert resp.status == 200
+        assert resp.content_type == "text/html; charset=utf-8"
+        let text: str = body_text(resp)
+        assert text.starts_with("<!doctype html>")
+        assert std.text.contains(text, "id=\"input\"")
+        assert std.text.contains(text, "fetch(\"/chat\"")
+    }
+}
+
+test "the proxy answers a turn from a real loopback model server" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        http.TlsNone,
+        http.ClientFetch(aichat.Config { base: "http://127.0.0.1" }.fetch_policy()),
+    } {
+        provide {
+            aichat.MockApi,
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+            let handle_ch: std.sync.Channel<http.ServerHandle> =
+                std.sync.Channel.new<http.ServerHandle>(1)
+            defer port_ch.close_drain(|move _: u16| {})
+            defer handle_ch.close_drain(|move h: http.ServerHandle| { h.release() })
+            let bad_cell: std.sync.Shared<std.sync.Mutex<bool>> =
+                std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move bad_cell)
+            scope {
+                let t = fork {
+                    let bad_share = bad_cell.share()
+                    defer std.sync.Shared.release_mutex(move bad_share)
+                    try {
+                        aichat.serve_loopback(port_ch, handle_ch)?
+                    } catch {
+                        http.RouteConflict.Duplicate { .. }
+                            | http.RouteConflict.AmbiguousParam { .. }
+                            | http.RouteConflict.AmbiguousAffix { .. }
+                            | http.RouteConflict.DuplicateRouteId { .. }
+                            | http.RouteConflict.InvalidPattern { .. }
+                            | http.RouteConflict.BacktrackLimitExceeded { .. }
+                            | std.sys.IoError { .. } =>
+                            std.sync.Shared.with_mutex(bad_share, { mut b => b = true })
+                        _ => ?,
+                    }
+                }
+                let port: u16 = (try port_ch.recv()).ok() ?? 0
+                let got_port: bool = port != 0
+                let ok_turn: bool = false
+                let ok_text: bool = false
+                if got_port {
+                    provide {
+                        std.sys.Env.Overlay((try { base_patch(port)? }).ok() ??
+                            std.sys.EnvPatch.new()),
+                        WebApi,
+                    } {
+                        let resp: http.Response = http.call(.Post, "/chat",
+                            "Content-Type: application/json", chat_json("hello"))
+                        ok_turn = resp.status == 200
+                        let done: WebReply = (try {
+                            std.json.decode<WebReply>(body_text(resp))?
+                        }).ok() ?? WebReply { reply: "", model: "" }
+                        ok_text = done.reply == "you said: hello" && done.model == "local"
+                    }
+                }
+                let got_handle: bool = false
+                let h_res: std.Result<http.ServerHandle, std.sync.TryRecvError> =
+                    handle_ch.try_recv()
+                match move h_res {
+                    .Ok(h) => { h.shutdown(); h.release(); got_handle = true },
+                    .Err(.Empty) => (),
+                    .Err(.Closed) => (),
+                }
+                t.cancel()
+                assert got_port
+                assert ok_turn
+                assert ok_text
+                assert got_handle
+                assert !(std.sync.Shared.with_mutex(bad_cell, { b => b }))
+            }
+        }
+    }
+}
+
+test "a closed model server becomes a clear proxy error" {
+    provide {
+        std.sys.Host,
+        http.LiteralLookup,
+        http.TlsNone,
+        http.ClientFetch(aichat.Config { base: "http://127.0.0.1" }.fetch_policy()),
+    } {
+        provide {
+            std.sys.Env.Overlay(base_patch(9)?),
+            WebApi,
+        } {
+            let resp: http.Response = http.call(.Post, "/chat",
+                "Content-Type: application/json", chat_json("hello"))
+            assert resp.status == 502
+            assert std.text.contains(body_text(resp), "model server")
+        }
+    }
+}
+
+test "the page exposes a key field that the browser sends per turn" {
+    provide {
+        std.sys.Host,
+        http.LiteralLookup,
+        http.TlsNone,
+        http.ClientFetch(aichat.Config { base: "http://127.0.0.1" }.fetch_policy()),
+        WebApi,
+    } {
+        let text: str = body_text(http.call(.Get, "/", "", ""))
+        assert std.text.contains(text, "id=\"key\"")
+        assert std.text.contains(text, "\"X-Api-Key\"")
+        assert std.text.contains(text, "localStorage.setItem(\"aichat.key\"")
+    }
+}
+
+test "a typed key overrides the environment key and a control byte is refused" {
+    let cfg: aichat.Config = aichat.Config { key: "envkey" }
+    try {
+        key_override(mut cfg, .Some("browserkey"))?
+        assert cfg.key == "browserkey"
+    } catch { err => assert false }
+    let cfg2: aichat.Config = aichat.Config { key: "envkey" }
+    try {
+        key_override(mut cfg2, .None)?
+        assert cfg2.key == "envkey"
+    } catch { err => assert false }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("sk-")
+    buf.push_byte('\n')
+    let bad: str = buf.to_str()?
+    let res: std.Result<(), http.InvalidHeader> =
+        try { key_override(mut cfg2, .Some(bad))? }
+    assert res.is_err()
+    assert cfg2.key == "envkey"
+}
+
+test "the forwarded key reaches the model server as a bearer token" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        http.TlsNone,
+        http.ClientFetch(aichat.Config { base: "http://127.0.0.1" }.fetch_policy()),
+    } {
+        provide {
+            aichat.MockApi,
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+            let handle_ch: std.sync.Channel<http.ServerHandle> =
+                std.sync.Channel.new<http.ServerHandle>(1)
+            defer port_ch.close_drain(|move _: u16| {})
+            defer handle_ch.close_drain(|move h: http.ServerHandle| { h.release() })
+            let ok_turn: bool = false
+            let ok_key: bool = false
+            let bad_cell: std.sync.Shared<std.sync.Mutex<bool>> =
+                std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move bad_cell)
+            scope {
+                let t = fork {
+                    let bad_share = bad_cell.share()
+                    defer std.sync.Shared.release_mutex(move bad_share)
+                    try {
+                        aichat.serve_loopback(port_ch, handle_ch)?
+                    } catch {
+                        http.RouteConflict.Duplicate { .. }
+                            | http.RouteConflict.AmbiguousParam { .. }
+                            | http.RouteConflict.AmbiguousAffix { .. }
+                            | http.RouteConflict.DuplicateRouteId { .. }
+                            | http.RouteConflict.InvalidPattern { .. }
+                            | http.RouteConflict.BacktrackLimitExceeded { .. }
+                            | std.sys.IoError { .. } =>
+                            std.sync.Shared.with_mutex(bad_share, { mut b => b = true })
+                        _ => ?,
+                    }
+                }
+                let port: u16 = (try port_ch.recv()).ok() ?? 0
+                if port != 0 {
+                    provide {
+                        std.sys.Env.Overlay((try { base_patch(port)? }).ok() ??
+                            std.sys.EnvPatch.new()),
+                        WebApi,
+                    } {
+                        let resp: http.Response = http.call(.Post, "/chat",
+                            "Content-Type: application/json\r\nX-Api-Key: sk-test1234",
+                            chat_json("key check?"))
+                        ok_turn = resp.status == 200
+                        let done: WebReply = (try {
+                            std.json.decode<WebReply>(body_text(resp))?
+                        }).ok() ?? WebReply { reply: "", model: "" }
+                        ok_key = done.reply == "sk-test1234"
+                    }
+                }
+                match handle_ch.try_recv() {
+                    .Ok(h) => { h.shutdown(); h.release() },
+                    .Err(.Empty) => (),
+                    .Err(.Closed) => (),
+                }
+                t.cancel()
+                assert port != 0
+                assert ok_turn
+                assert ok_key
+                assert !(std.sync.Shared.with_mutex(bad_cell, { b => b }))
+            }
+        }
+    }
+}
+
+test "a key with a space is refused before any request is sent" {
+    provide {
+        std.sys.Host,
+        http.LiteralLookup,
+        http.TlsNone,
+        http.ClientFetch(aichat.Config { base: "http://127.0.0.1" }.fetch_policy()),
+        std.sys.Env.Overlay(base_patch(9)?),
+        WebApi,
+    } {
+        let resp: http.Response = http.call(.Post, "/chat",
+            "Content-Type: application/json\r\nX-Api-Key: sk abc",
+            chat_json("hello"))
+        assert resp.status == 400
+        let text: str = body_text(resp)
+        assert std.text.contains(text, "bad_key")
+        assert std.text.contains(text, "spaces")
+    }
+}

@@ -1,0 +1,193 @@
+/// Tests against a stand-in for a local model server, including a real cleartext
+/// loopback round trip, since that is the path a machine-local model uses.
+namespace aichat
+
+
+priv fn response_text(resp: http.Response) -> str {
+    match resp.body {
+        .Text(t) => t.clone(),
+        .Bytes(b) => (try { std.text.from_utf8_slice(b.view_of())? }).ok() ?? "",
+        _ => "",
+    }
+}
+
+pub fn chat_body(cfg: Config, text: str) -> str {
+    std.json.encode(chat_request(cfg, one_history(text).view_of()))
+}
+
+test "the mock server answers a buffered completion" {
+    provide { MockApi } {
+        let resp = http.call(.Post, "/v1/chat/completions", "Content-Type: application/json",
+            chat_body(Config { base: "http://mock/v1", model: "mock", system: "", stream: false },
+                "hello"))
+        assert resp.status == 200
+        let done = std.json.decode<ChatCompletion>(response_text(resp))?
+        assert choice_text(done) == .Some("you said: hello")
+    }
+}
+
+test "the mock server streams event-stream chunks" {
+    provide { MockApi } {
+        let resp = http.call(.Post, "/v1/chat/completions", "Content-Type: application/json",
+            chat_body(Config { base: "http://mock/v1", model: "mock", system: "", stream: true },
+                "hello world"))
+        assert resp.status == 200
+        assert resp.content_type == "text/event-stream"
+        let bytes: Vec<u8> = std.bytes.of_str(response_text(resp))
+        let parser: http.SseParser = http.SseParser.new()
+        let at: u64 = 0
+        let out: str = ""
+        loop {
+            let .Some(e) = http.SseParser.step(mut parser, bytes.view_of(), mut at)? else { break () }
+            if e.data == "[DONE]" { break () }
+            let token: Option<str> = stream_text(e.data)?
+            if token is .Some(t) { out.push(t) }
+        }
+        assert out == "you said: hello world"
+    }
+}
+
+priv fn run_mock_server(move srv: http.BoundServer)
+    needs {
+        http.Exchange,
+        http.Ticker,
+        http.SseHub,
+        http.WorkerLane,
+        http.PipeLane,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+    }
+    fails { std.sys.IoError, http.RouteConflict } {
+    srv.run()?
+}
+
+pub fn serve_loopback(
+    port_ch: std.sync.Channel<u16>,
+    handle_ch: std.sync.Channel<http.ServerHandle>,
+)
+    needs {
+        http.Exchange,
+        http.Ticker,
+        http.SseHub,
+        http.WorkerLane,
+        http.PipeLane,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+    }
+    fails { std.sys.IoError, http.RouteConflict, std.tasks.NoError } {
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig {})?
+    let _ = port_ch.send(move srv.port())
+    match handle_ch.send(move handle) {
+        .Ok(()) => (),
+        .Err(.Full { item }) => item.release(),
+        .Err(.Closed { item }) => item.release(),
+    }
+    run_mock_server(move srv)?
+}
+
+/// Bind the mock server on a loopback port and run one turn against it.
+priv fn loopback_turn(prompt: str, stream: bool) -> str
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        http.HostLookup,
+        http.Tls,
+        http.Client,
+        http.Exchange,
+        http.Ticker,
+        http.SseHub,
+        http.WorkerLane,
+        http.PipeLane,
+        std.tasks.Tasks,
+    }
+    fails { std.tasks.NoError } {
+    let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+    let handle_ch: std.sync.Channel<http.ServerHandle> =
+        std.sync.Channel.new<http.ServerHandle>(1)
+    defer port_ch.close_drain(|move _: u16| {})
+    defer handle_ch.close_drain(|move h: http.ServerHandle| { h.release() })
+    let out: str = ""
+    let bad_cell: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move bad_cell)
+    scope {
+        let t = fork {
+            let bad_share = bad_cell.share()
+            defer std.sync.Shared.release_mutex(move bad_share)
+            try {
+                serve_loopback(port_ch, handle_ch)?
+            } catch {
+                http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. }
+                    | std.sys.IoError { .. } =>
+                    std.sync.Shared.with_mutex(bad_share, { mut b => b = true })
+                _ => ?,
+            }
+        }
+        let port: u16 = (try port_ch.recv()).ok() ?? 0
+        assert port != 0
+        let cfg = Config { base: "http://127.0.0.1:$port/v1", model: "mock", system: "", stream }
+        try {
+            chat(cfg, one_history(prompt).view_of(), |s: str| -> () { out.push(s) })?
+            let .Some(h) = (try handle_ch.recv()).ok() else { assert false }
+            h.shutdown()
+            h.release()
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => out.push("<client-error>"),
+            http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken
+                | http.InvalidHeader.BadNameByte { .. }
+                | http.InvalidHeader.BadValueByte { .. } => out.push("<header-error>"),
+        }
+        t.join()?
+        let bad = std.sync.Shared.with_mutex(bad_cell, { b => b })
+        if bad { out.push("<server-failure>") }
+    }
+    out
+}
+
+test "a real completion round trip over cleartext loopback" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        http.TlsNone,
+        http.ClientFetch(Config { base: "http://127.0.0.1" }.fetch_policy()),
+    } {
+        provide {
+            MockApi,
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            assert loopback_turn("hello", false)? == "you said: hello"
+        }
+    }
+}
+
+test "a real streaming round trip over cleartext loopback" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        http.TlsNone,
+        http.ClientFetch(Config { base: "http://127.0.0.1" }.fetch_policy()),
+    } {
+        provide {
+            MockApi,
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            assert loopback_turn("hello world", true)? == "you said: hello world"
+        }
+    }
+}

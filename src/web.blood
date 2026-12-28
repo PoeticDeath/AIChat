@@ -1,0 +1,243 @@
+/// The browser front end: a small HTTP server that serves one page and proxies
+/// chat turns to the same OpenAI-compatible client the CLI and window use.
+namespace aichat.web
+
+@derive(std.Json)
+pub struct WebReply {
+    pub reply: str,
+    pub model: str,
+}
+
+pub fn config_from_env() -> aichat.Config needs { std.sys.Env } {
+    let cfg: aichat.Config = aichat.Config {}
+    aichat.apply_env(mut cfg)
+    cfg
+}
+
+/// A key typed in the page's key field wins over `OPENAI_API_KEY`. Checked against
+/// RFC 9110 field-value rules here, so a key carrying control bytes fails with
+/// `bad_key` instead of reaching `http.Client` as header-injection bait.
+pub fn key_override(mut cfg: aichat.Config, move key: Option<str>) -> ()
+    fails { http.InvalidHeader } {
+    if key is .None { return () }
+    let .Some(k) = key else { return () }
+    http.validate_header_name("Authorization")?
+    http.validate_header_value("Authorization", std.bytes.of_str(k).view_of())?
+    cfg.key = k.clone()
+}
+
+/// The reply for one `/chat` turn: every token the client produced, in order.
+pub fn web_reply(cfg: aichat.Config, body: str) -> str
+    needs {
+        http.Client,
+        http.Tls,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        http.HostLookup,
+    }
+    fails { std.json.Bad, http.ClientError, http.InvalidHeader } {
+    let parsed: aichat.ChatRequest = std.json.decode<aichat.ChatRequest>(body)?
+    let out: str = ""
+    aichat.chat(cfg, parsed.messages.view_of(), |t: str| -> () { out.push(t) })?
+    out
+}
+
+/// `key shown = last 4 chars only`, so the startup line never prints a secret.
+pub fn key_label(key: str) -> str {
+    if key.is_empty() { return "none" }
+    if key.len() <= 4 { return "****" }
+    let tail: str = key[key.len() - 4..]
+    "****$tail"
+}
+
+priv fn page() -> str {
+    """
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>aichat</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: #14161a; color: #e8eaed;
+  display: flex; flex-direction: column; height: 100vh; }
+header { padding: 12px 16px; border-bottom: 1px solid #2a2d33; display: flex; gap: 10px; align-items: baseline; }
+header b { font-size: 16px; }
+#status { color: #9aa0a6; font-size: 13px; flex: 1; }
+label.key { display: flex; gap: 6px; align-items: baseline; color: #9aa0a6; font-size: 13px; }
+input#key { width: 150px; min-height: 32px; background: #1d1f24; color: #e8eaed;
+  border: 1px solid #303339; border-radius: 8px; padding: 4px 8px; font: 14px system-ui, sans-serif; }
+input#key:focus { outline: 2px solid #4b8fd6; border-color: #4b8fd6; }
+#log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.row { display: flex; gap: 8px; }
+.who { flex: 0 0 34px; color: #9aa0a6; font-size: 13px; }
+.body { flex: 1; white-space: pre-wrap; overflow-wrap: break-word; }
+.you .body { color: #cfe1ff; }
+footer { padding: 12px 16px; border-top: 1px solid #2a2d33; display: flex; gap: 8px; align-items: flex-end; }
+textarea { flex: 1; resize: none; background: #1d1f24; color: #e8eaed; border: 1px solid #303339;
+  border-radius: 8px; padding: 8px; font: 15px/1.4 system-ui, sans-serif; }
+textarea:focus { outline: 2px solid #4b8fd6; border-color: #4b8fd6; }
+button { min-width: 64px; min-height: 40px; border-radius: 8px; border: 1px solid #303339;
+  background: #2a2d33; color: #e8eaed; font: 15px system-ui, sans-serif; cursor: pointer; }
+button:hover { background: #343841; }
+button:focus-visible { outline: 2px solid #4b8fd6; }
+button.mini { min-width: 40px; min-height: 32px; font: 13px system-ui, sans-serif; }
+#send { background: #2b62a8; border-color: #2b62a8; }
+#send:hover { background: #3574bd; }
+</style></head>
+<body>
+<header><b>aichat</b><span id="status">local model</span>
+<label class="key">key <input id="key" type="password" autocomplete="off" spellcheck="false"
+  placeholder="OpenAI API key" aria-label="OpenAI API key" title="Sent as the bearer key to the model server"></label>
+<button class="mini" id="showkey" aria-label="Show the key">show</button>
+</header>
+<main id="log" aria-label="transcript"></main>
+<footer>
+<textarea id="input" rows="2" placeholder="Type a message, Enter to send"></textarea>
+<button id="send">Send</button>
+<button id="clear">Clear</button>
+</footer>
+<script>
+const log = document.getElementById("log");
+const input = document.getElementById("input");
+const status = document.getElementById("status");
+const key = document.getElementById("key");
+key.value = localStorage.getItem("aichat.key") || "";
+key.addEventListener("input", function () {
+  localStorage.setItem("aichat.key", key.value);
+});
+document.getElementById("showkey").addEventListener("click", function () {
+  key.type = key.type === "password" ? "text" : "password";
+});
+let history = [];
+function add(role, text) {
+  const row = document.createElement("div");
+  row.className = "row " + role;
+  const who = document.createElement("span");
+  who.className = "who";
+  who.textContent = role;
+  const body = document.createElement("span");
+  body.className = "body";
+  body.textContent = text;
+  row.append(who, body);
+  log.append(row);
+  log.scrollTop = log.scrollHeight;
+}
+async function send() {
+  const text = input.value.trim();
+  if (!text) { return; }
+  input.value = "";
+  history.push({ role: "user", content: text });
+  add("you", text);
+  status.textContent = "thinking...";
+  let r;
+  try {
+    r = await fetch("/chat", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Api-Key": key.value.trim() },
+      body: JSON.stringify({ model: "browser", messages: history, stream: false }) });
+  } catch (e) { status.textContent = "no answer from the aichat server"; return; }
+  let data;
+  try { data = await r.json(); } catch (e) { status.textContent = "server reply was not JSON"; return; }
+  if (!r.ok) {
+    status.textContent = data && data.message ? data.message : "server refused the turn";
+    return;
+  }
+  history.push({ role: "assistant", content: data.reply });
+  add("ai", data.reply);
+  status.textContent = "";
+}
+document.getElementById("send").addEventListener("click", send);
+document.getElementById("clear").addEventListener("click", function () {
+  history = [];
+  log.innerHTML = "";
+  status.textContent = "";
+});
+input.addEventListener("keydown", function (e) {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+</script>
+</body></html>
+"""
+}
+
+priv layer WebApi: http.App needs {
+        std.sys.Env,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        http.Client,
+        http.Tls,
+        http.HostLookup,
+    } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Post, "/chat", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == 0 {
+            return http.Response.bytes(200, std.bytes.of_str(page()))
+                .with_content_type("text/html; charset=utf-8")
+        }
+        let body: str = (try { std.text.from_utf8_slice(req.body_bytes())? }).ok() ?? ""
+        let cfg: aichat.Config = config_from_env()
+        let key_res: std.Result<(), http.InvalidHeader> =
+            try { key_override(mut cfg, req.header("X-Api-Key"))? }
+        if key_res.is_err() {
+            return http.Response.error_json(400, "bad_key",
+                "the key must be ASCII with no spaces or control bytes")
+        }
+        let out: str = ""
+        try {
+            out = web_reply(cfg, body)?
+        } catch {
+            std.json.Bad { .. } =>
+                return http.Response.error_json(400, "bad_json", "the turn body was not JSON")
+            http.ClientError.Response { status, .. } =>
+                return http.Response.error_json(502, "upstream",
+                    "the model server answered ${status} at ${cfg.chat_url()}")
+            http.ClientError.Request { .. } =>
+                return http.Response.error_json(502, "upstream",
+                    "no answer from the model server at ${cfg.chat_url()}")
+            http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken
+                | http.InvalidHeader.BadNameByte { .. }
+                | http.InvalidHeader.BadValueByte { .. } =>
+                return http.Response.error_json(400, "bad_key",
+                    "the key cannot contain spaces, control bytes, or non-ASCII")
+        }
+        http.Response.json(200, WebReply { reply: out, model: cfg.model.clone() })
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let cfg: aichat.Config = config_from_env()
+        std.sys.Stdio.write_out("aichat web: model ${cfg.model} at ${cfg.chat_url()}, key ${key_label(cfg.key)}\n")?
+        provide {
+            WebApi,
+            http.DnsLookup,
+            http.TlsNone,
+            http.ClientFetch(cfg.fetch_policy()),
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig {})?
+            defer handle.release()
+            try {
+                std.sys.Stdio.write_out("open http://127.0.0.1:${srv.port()}/ in a browser\n")?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("aichat web: the server is running")
+                }
+            }
+            http.BoundServer.run(move srv)?
+        }
+    }
+    0
+}

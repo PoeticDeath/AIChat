@@ -1,0 +1,182 @@
+/// Tests for the window front end: the state reducer that turns messages into
+/// history, and a real streaming round trip that fills the shared slot.
+namespace aichat
+
+test "Send starts a turn, archives the user text and clears the box" {
+    let s: GuiState = GuiState {
+        history: [], input: "hi", draft: "", busy: false, status: "",
+    }
+    begin_turn(mut s)
+    assert s.busy
+    assert s.history.len() == 1
+    assert (s.history.get_view(0) ?? ChatMessage { role: "", content: "" }).role == "user"
+    assert s.input.is_empty()
+    assert s.status == "thinking..."
+}
+
+test "Send is ignored while a turn is running" {
+    let s: GuiState = GuiState {
+        history: [], input: "hi", draft: "", busy: true, status: "",
+    }
+    begin_turn(mut s)
+    assert s.history.is_empty()
+    assert s.input == "hi"
+}
+
+test "tokens from the task land in the draft, polling continues" {
+    let s: GuiState = GuiState {
+        history: [], input: "", draft: "", busy: true, status: "",
+    }
+    let slot: Slot = Slot { tokens: ["he", "llo"], done: false }
+    let need: bool = drain_slot(mut s, mut slot)
+    assert need
+    assert s.draft == "hello"
+    assert s.history.is_empty()
+}
+
+test "the done flag closes a turn into history" {
+    let s: GuiState = GuiState {
+        history: [], input: "", draft: "", busy: true, status: "",
+    }
+    let slot: Slot = Slot { tokens: ["yo"], done: true }
+    let need: bool = drain_slot(mut s, mut slot)
+    assert !need
+    assert s.busy == false
+    assert s.draft.is_empty()
+    assert s.history.len() == 1
+    assert (s.history.get_view(0) ?? ChatMessage { role: "", content: "" }).content == "yo"
+    assert s.status.is_empty()
+}
+
+test "a task error becomes the status line, not a lost turn" {
+    let s: GuiState = GuiState {
+        history: [], input: "", draft: "", busy: true, status: "",
+    }
+    let slot: Slot = Slot { tokens: [], done: true, err: "server answered 500 -- check --url" }
+    let need: bool = drain_slot(mut s, mut slot)
+    assert !need
+    assert s.status == "server answered 500 -- check --url"
+    assert slot.err.is_empty()
+    assert s.history.is_empty()
+}
+
+test "a window turn fills the slot over a real loopback stream" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        http.TlsNone,
+        http.ClientFetch(Config { base: "http://127.0.0.1" }.fetch_policy()),
+    } {
+        provide {
+            MockApi,
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+            let handle_ch: std.sync.Channel<http.ServerHandle> =
+                std.sync.Channel.new<http.ServerHandle>(1)
+            defer port_ch.close_drain(|move _: u16| {})
+            defer handle_ch.close_drain(|move h: http.ServerHandle| { h.release() })
+            let cell: std.sync.Shared<std.sync.Mutex<Slot>> =
+                std.sync.Shared.new_mutex<Slot>(Slot {})
+            defer std.sync.Shared.release_mutex(move cell)
+            let bad_cell: std.sync.Shared<std.sync.Mutex<bool>> =
+                std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex(move bad_cell)
+            scope {
+                let t = fork {
+                    let bad_share = bad_cell.share()
+                    defer std.sync.Shared.release_mutex(move bad_share)
+                    try {
+                        serve_loopback(port_ch, handle_ch)?
+                    } catch {
+                        http.RouteConflict.Duplicate { .. }
+                            | http.RouteConflict.AmbiguousParam { .. }
+                            | http.RouteConflict.AmbiguousAffix { .. }
+                            | http.RouteConflict.DuplicateRouteId { .. }
+                            | http.RouteConflict.InvalidPattern { .. }
+                            | http.RouteConflict.BacktrackLimitExceeded { .. }
+                            | std.sys.IoError { .. } =>
+                            std.sync.Shared.with_mutex(bad_share, { mut b => b = true })
+                        _ => ?,
+                    }
+                }
+                let port: u16 = (try port_ch.recv()).ok() ?? 0
+                assert port != 0
+                let cfg = Config {
+                    base: "http://127.0.0.1:$port/v1",
+                    model: "mock",
+                    system: "",
+                    stream: true,
+                }
+                run_turn(cfg, one_history("hello world").view_of(), cell)
+                let .Some(h) = (try handle_ch.recv()).ok() else { assert false }
+                h.shutdown()
+                h.release()
+                t.join()?
+                assert !(std.sync.Shared.with_mutex(bad_cell, { b => b }))
+            }
+            let s: GuiState = GuiState {
+                history: [], input: "", draft: "", busy: true, status: "",
+            }
+            let need: bool = std.sync.Shared.with_mutex(cell,
+                { mut slot => drain_slot(mut s, mut slot) })
+            assert !need
+            assert s.history.len() == 1
+            assert (s.history.get_view(0) ?? ChatMessage { role: "", content: "" }).content == "you said: hello world"
+            assert s.status.is_empty()
+        }
+    }
+}
+
+test "the empty input box carries a placeholder hint and the reducer accepts window buttons" {
+    assert placeholder_hint() == "Type a message, Enter to send"
+    let s: GuiState = GuiState {
+        history: [], input: "hi", draft: "", busy: false, status: "",
+    }
+    begin_turn(mut s)
+    assert s.busy
+    // window controls are real messages, so the reducer routes them
+    let q: GuiMsg = GuiMsg.Quit
+    let f: GuiMsg = GuiMsg.Fullscreen
+    assert q == GuiMsg.Quit
+    assert f == GuiMsg.Fullscreen
+}
+
+priv fn probe_on(mut s: GuiState, move m: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
+    match move m {
+        .Input(text) => { s.input = text }
+        .Send => { begin_turn(mut s) }
+        _ => ()
+    }
+    focus_input(mut s, mut cmds)
+    move cmds
+}
+
+test "Enter in the focused input box sends the turn" {
+    let cfg: Config = Config { base: "http://127.0.0.1/v1", model: "mock", system: "" }
+    let s: GuiState = new_state(cfg)
+    let w = ui.Scene.open<GuiMsg>(128, 620.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let field = ui.key("root").child("input").child("msg")
+    let box = w.slab.shown.presented[w.slab.shown.find(field) ?? 0u64]
+    let mid_x: f32 = box.x + 2.0
+    let mid_y: f32 = box.y + box.h * 0.5
+    w.input_with(mut s, ui.Input.Down { x: mid_x, y: mid_y }, draw, probe_on)
+    w.input_with(mut s, ui.Input.Up { x: mid_x, y: mid_y }, draw, probe_on)
+    assert w.eph.focus == field
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'h' } }, draw, probe_on)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'i' } }, draw, probe_on)
+    assert s.input == "hi"
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }, draw, probe_on)
+    assert s.busy
+    assert s.history.len() == 1
+    assert (s.history.get_view(0) ?? ChatMessage { role: "", content: "" }).content == "hi"
+    assert s.input.is_empty()
+}

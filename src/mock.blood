@@ -1,0 +1,104 @@
+/// A stand-in model server for demos and end-to-end checks: it answers chat
+/// completions by echoing the last user message, in buffered and streaming form.
+namespace aichat
+
+priv fn bearer_of(auth: str) -> str {
+    if !auth.starts_with("Bearer ") { return "" }
+    auth[7..]
+}
+
+priv fn mock_reply(parsed: Option<ChatRequest>, auth: str) -> str {
+    let last: str = ""
+    if parsed is .Some(r) {
+        for m in r.messages {
+            if m.role == "user" { last = m.content.clone() }
+        }
+    }
+    if last == "key check?" { return bearer_of(auth).clone() }
+    if last.is_empty() { "" } else { "you said: $last" }
+}
+
+priv fn mock_sse(reply: str) -> str {
+    let out: str = ""
+    let words: Vec<str> = reply.split(" ")
+    loop (i: u64 = 0) {
+        if i >= words.len() { break () }
+        let .Some(tok) = words.get_cloned(i) else { break () }
+        if i + 1 < words.len() { tok.push(" ") }
+        let chunk = ChatCompletion {
+            id: "mock",
+            model: "mock",
+            choices: [Choice {
+                index: 0,
+                delta: .Some(Delta { role: "assistant", content: tok }),
+                finish_reason: .None,
+            }],
+        }
+        out.push(http.format_sse_event(.None, .None, std.json.encode(chunk), .None))
+        continue(i + 1)
+    }
+    out.push(http.format_sse_event(.None, .None, "[DONE]", .None))
+    out
+}
+
+pub layer MockApi: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/v1/chat/completions", 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id != 0 { return http.Response.status(404) }
+        let body: str = (try { std.text.from_utf8_slice(req.body_bytes())? }).ok() ?? ""
+        let parsed: Option<ChatRequest> = (try { std.json.decode<ChatRequest>(body)? }).ok()
+        let auth: str = req.header("Authorization") ?? ""
+        let reply: str = mock_reply(parsed, auth).clone()
+        if reply.is_empty() {
+            return http.Response.error_json(400, "bad_request", "no user message")
+        }
+        if parsed is .Some(r) {
+            if r.stream {
+                return http.Response.bytes(200, std.bytes.of_str(mock_sse(reply)))
+                    .with_content_type("text/event-stream")
+            }
+        }
+        http.Response.json(200, ChatCompletion {
+            id: "mock",
+            model: "mock",
+            choices: [Choice {
+                index: 0,
+                message: .Some(ChatMessage { role: "assistant", content: reply }),
+                delta: .None,
+                finish_reason: .Some("stop"),
+            }],
+        })
+    }
+}
+namespace aichat.mock
+
+namespace aichat.mock
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        provide {
+            aichat.MockApi,
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig {})?
+            defer handle.release()
+            try {
+                std.sys.Stdio.write_out("mock model server at http://127.0.0.1:${srv.port()}/v1\n")?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("aichat mock: the server is running")
+                }
+            }
+            http.BoundServer.run(move srv)?
+        }
+    }
+    0
+}
