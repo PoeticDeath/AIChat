@@ -180,3 +180,4 @@ test "Enter in the focused input box sends the turn" {
     assert (s.history.get_view(0) ?? ChatMessage { role: "", content: "" }).content == "hi"
     assert s.input.is_empty()
 }
+

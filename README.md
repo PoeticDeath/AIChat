@@ -8,6 +8,8 @@ be tested without a real model.
 
 ## Layout
 
+Sources live in `src/` (the package root).
+
 | File | What it holds |
 | --- | --- |
 | `api.blood` | client library: `Config`, `chat` (buffered and SSE streaming), request building, bearer key |
@@ -19,14 +21,6 @@ be tested without a real model.
 
 ## Toolchain
 
-Blood lives in `~/.local/blood` (in `PATH` via `~/.bashrc`), and this machine has
-no plain `clang`, so set the compiler for every build:
-
-```sh
-export PATH="$HOME/.local/blood:$PATH"
-export BLOOD_CC=clang-21
-```
-
 The GUI needs `wgpu-native` headers and library in the system search paths
 (`/usr/local/include/webgpu/{webgpu,wgpu}.h`, `/usr/local/lib/libwgpu_native.so`).
 Without them the build still succeeds but prints
@@ -37,7 +31,7 @@ so install into `/usr/local` (see `pkg/ui/README.md` in the Blood repo).
 ## Build
 
 ```sh
-cd ~/Documents/Strata/Workspace/aichat
+cd ~/Documents/Strata/Workspace/aichat/src
 BLOOD_CC=clang-21 blood build aichat.main      -o /tmp/aichat-cli    --release
 BLOOD_CC=clang-21 blood build aichat.gui.main  -o /tmp/aichat-gui    --release
 BLOOD_CC=clang-21 blood build aichat.web.main  -o /tmp/aichat-web    --release
@@ -67,11 +61,14 @@ env -u WAYLAND_DISPLAY DISPLAY=:0 OPENAI_BASE_URL=http://127.0.0.1:8080/v1 /tmp/
 
 The input box shows `Type a message, Enter to send` while empty, **Enter sends**
 (the binding is attached to the field node), `Send`/`Clear` sit beside it, and
-`Maximize` (fullscreen toggle) and `Close` (quit) sit in the header. Window
-buttons (minimize, maximize, close) come from the window manager: as an X11
-client under GNOME/mutter the titlebar has them. As a Wayland client, mutter does
-not offer the `xdg-decoration` manager, so the window is undecorated. Minimize is
-not available from inside the app: `ui` exposes only `Quit` and `Fullscreen`.
+`Maximize` (fullscreen toggle) and `Close` (quit) sit in the header. The
+transcript is drawn **newest first** (the streaming draft leads, then the newest
+history row), so the newest reply is visible without scrolling. Window buttons
+(minimize, maximize, close) come from the window manager: as an X11 client under
+GNOME/mutter the titlebar has them. As a Wayland client, mutter does not offer
+the `xdg-decoration` manager, so the window is undecorated. Minimize is not
+available from inside the app: `ui` exposes only `Quit` and `Fullscreen`.
+Pass `--demo` to open the window with prefilled transcript rows.
 
 Browser:
 
